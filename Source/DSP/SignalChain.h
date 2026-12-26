@@ -70,33 +70,33 @@ public:
     void prepare(double sampleRate, int samplesPerBlock, int numChannels)
     {
         fs = (sampleRate > 1000.0) ? sampleRate : 44100.0;
-        channels = juce::jmax(1, numChannels);
-        juce::dsp::ProcessSpec spec { fs, static_cast<juce::uint32>(samplesPerBlock), static_cast<juce::uint32>(channels) };
+        juce::ignoreUnused(numChannels);
+        juce::dsp::ProcessSpec monoSpec { fs, static_cast<juce::uint32>(juce::jmax(1, samplesPerBlock)), 1u };
 
-        wahFilter.prepare(spec);
-        odHighPass.prepare(spec);
-        odToneFilter.prepare(spec);
+        wahFilter.prepare(monoSpec);
+        odHighPass.prepare(monoSpec);
+        odToneFilter.prepare(monoSpec);
 
-        preBass.prepare(spec);
-        preMid.prepare(spec);
-        preTreble.prepare(spec);
-        pullBrightFilter.prepare(spec);
-        presenceFilter.prepare(spec);
+        preBass.prepare(monoSpec);
+        preMid.prepare(monoSpec);
+        preTreble.prepare(monoSpec);
+        pullBrightFilter.prepare(monoSpec);
+        presenceFilter.prepare(monoSpec);
 
         for (auto& f : eqBands)
-            f.prepare(spec);
+            f.prepare(monoSpec);
 
-        cabLowPass.prepare(spec);
-        cabHighPass.prepare(spec);
-        cabV30Peak1.prepare(spec);
-        cabV30Peak2.prepare(spec);
-        cabV30Notch.prepare(spec);
+        cabLowPass.prepare(monoSpec);
+        cabHighPass.prepare(monoSpec);
+        cabV30Peak1.prepare(monoSpec);
+        cabV30Peak2.prepare(monoSpec);
+        cabV30Notch.prepare(monoSpec);
 
-        delayLine.resize(static_cast<size_t>(fs * 1.5), 0.0f);
+        delayLine.assign(static_cast<size_t>(fs * 1.5), 0.0f);
         delayWriteIdx = 0;
 
-        chorusLineL.resize(static_cast<size_t>(fs * 0.08), 0.0f);
-        chorusLineR.resize(static_cast<size_t>(fs * 0.08), 0.0f);
+        chorusLineL.assign(static_cast<size_t>(fs * 0.08), 0.0f);
+        chorusLineR.assign(static_cast<size_t>(fs * 0.08), 0.0f);
         chorusWriteIdx = 0;
 
         gateEnv = 0.0f;
@@ -105,8 +105,6 @@ public:
         delayModPhase = 0.0f;
         for (int i = 0; i < 4; ++i)
             apState[i] = 0.0f;
-
-        lastParamsValid = false;
     }
 
     void reset()
@@ -168,26 +166,26 @@ public:
 
             // 2. Dunlop Cry Baby Wah
             if (p.wahOn)
-                mono = wahFilter.processSample(0, mono);
+                mono = wahFilter.processSample(mono);
 
             // 3. Overdrive Boost (Maxon OD808 or MXR GT-OD)
             if (p.odOn)
             {
-                mono = odHighPass.processSample(0, mono);
+                mono = odHighPass.processSample(mono);
                 const float odDriveGain = (p.odModel == 0)
                     ? juce::jmap(p.odDrive, 0.0f, 10.0f, 1.15f, 4.8f)
                     : juce::jmap(p.odDrive, 0.0f, 10.0f, 1.35f, 6.2f);
                 const float odLevelGain = juce::jmap(p.odLevel, 0.0f, 10.0f, 0.25f, 2.8f);
                 mono = std::tanh(mono * odDriveGain);
-                mono = odToneFilter.processSample(0, mono) * odLevelGain;
+                mono = odToneFilter.processSample(mono) * odLevelGain;
             }
 
             // 4. Dual-Amp Stage (Mark IV / Mark V / Dual Rec blended with Badlander 100)
-            mono = preBass.processSample(0, mono);
-            mono = preMid.processSample(0, mono);
-            mono = preTreble.processSample(0, mono);
+            mono = preBass.processSample(mono);
+            mono = preMid.processSample(mono);
+            mono = preTreble.processSample(mono);
             if (p.pullBright)
-                mono = pullBrightFilter.processSample(0, mono);
+                mono = pullBrightFilter.processSample(mono);
 
             const float primaryDrive = juce::jmap(p.gain, 0.0f, 10.0f, 0.6f, 9.5f)
                                      * juce::jmap(p.drive, 0.0f, 10.0f, 0.7f, 2.6f);
@@ -199,23 +197,23 @@ public:
             badlander = 0.65f * std::tanh(badlander * 2.2f) + 0.35f * badlander;
 
             mono = primary * (1.0f - p.ampBlend) + badlander * p.ampBlend;
-            mono = presenceFilter.processSample(0, mono);
+            mono = presenceFilter.processSample(mono);
 
             // 5. Mesa 5-Band Graphic EQ
             if (p.eqOn)
             {
                 for (auto& band : eqBands)
-                    mono = band.processSample(0, mono);
+                    mono = band.processSample(mono);
             }
 
             // 6. Mesa Rectifier 4x12 V30 Cabinet Simulation
             if (p.cabOn)
             {
-                mono = cabHighPass.processSample(0, mono);
-                mono = cabV30Peak1.processSample(0, mono);
-                mono = cabV30Notch.processSample(0, mono);
-                mono = cabV30Peak2.processSample(0, mono);
-                mono = cabLowPass.processSample(0, mono);
+                mono = cabHighPass.processSample(mono);
+                mono = cabV30Peak1.processSample(mono);
+                mono = cabV30Notch.processSample(mono);
+                mono = cabV30Peak2.processSample(mono);
+                mono = cabLowPass.processSample(mono);
             }
 
             // 7a. MXR EVH Phase 90 (4-stage all-pass)
@@ -227,8 +225,8 @@ public:
                 const float minF = 350.0f;
                 const float maxF = 2400.0f;
                 const float f = minF + lfo * (maxF - minF);
-                const float a = (1.0f - static_cast<float>(std::tan(juce::MathConstants<double>::pi * f / fs))) /
-                                (1.0f + static_cast<float>(std::tan(juce::MathConstants<double>::pi * f / fs)));
+                const float t = static_cast<float>(std::tan(juce::MathConstants<double>::pi * static_cast<double>(f) / fs));
+                const float a = (1.0f - t) / (1.0f + t);
                 float x = mono;
                 const float fb = p.phaserScript ? 0.25f : 0.60f;
                 x += apState[3] * fb;
@@ -256,8 +254,8 @@ public:
                 chorusLineL[chorusWriteIdx] = outL;
                 chorusLineR[chorusWriteIdx] = outR;
 
-                const float dL = static_cast<float>(fs * (0.008 + 0.012 * p.chorusDepth * modL));
-                const float dR = static_cast<float>(fs * (0.008 + 0.012 * p.chorusDepth * modR));
+                const float dL = static_cast<float>(fs * (0.008 + 0.012 * static_cast<double>(p.chorusDepth * modL)));
+                const float dR = static_cast<float>(fs * (0.008 + 0.012 * static_cast<double>(p.chorusDepth * modR)));
                 const float wetL = readInterpolated(chorusLineL, chorusWriteIdx, dL);
                 const float wetR = readInterpolated(chorusLineR, chorusWriteIdx, dR);
 
@@ -274,10 +272,9 @@ public:
                 if (delayModPhase >= 1.0f) delayModPhase -= 1.0f;
                 const float modMs = p.delayMod ? (3.5f * std::sin(juce::MathConstants<float>::twoPi * delayModPhase)) : 0.0f;
                 const float delaySamples = juce::jlimit(1.0f, static_cast<float>(delayLine.size() - 2),
-                    static_cast<float>(fs * (p.delayTimeMs + modMs) * 0.001f));
+                    static_cast<float>(fs * static_cast<double>(p.delayTimeMs + modMs) * 0.001));
 
                 const float delayed = readInterpolated(delayLine, delayWriteIdx, delaySamples);
-                // Dark BBD analog coloration via simple 1-pole soft saturation
                 const float filtered = std::tanh(delayed * 0.92f) * 0.88f;
                 delayLine[delayWriteIdx] = (outL + outR) * 0.5f + filtered * p.delayFeedback;
                 delayWriteIdx = (delayWriteIdx + 1) % delayLine.size();
@@ -305,7 +302,6 @@ public:
 private:
     static float processPrimaryAmp(float x, float drive, int model, bool harmonics)
     {
-        // Multi-stage asymmetric tube waveshaper approximating Mesa cascaded triodes
         float s = std::tanh(x * drive * (model == 2 ? 1.12f : 1.0f));
         if (model == 0) // Mark IV Lead
         {
@@ -340,50 +336,41 @@ private:
     {
         using Coeffs = juce::dsp::IIR::Coefficients<float>;
 
-        // Wah filter sweep (380 Hz to 2150 Hz)
         const float wahFreq = juce::jmap(p.wahPos, 0.0f, 1.0f, 380.0f, 2150.0f);
-        *wahFilter.state = *Coeffs::makeBandPass(fs, wahFreq, 4.2f);
+        wahFilter.coefficients = Coeffs::makeBandPass(fs, wahFreq, 4.2f);
 
-        // OD tight high-pass & tone tilt
         const float odHp = (p.odModel == 0) ? 720.0f : 580.0f;
-        *odHighPass.state = *Coeffs::makeHighPass(fs, odHp * 0.45f, 0.707f);
+        odHighPass.coefficients = Coeffs::makeHighPass(fs, odHp * 0.45f, 0.707f);
         const float odToneDb = juce::jmap(p.odTone, 0.0f, 10.0f, -6.0f, 7.0f);
-        *odToneFilter.state = *Coeffs::makeHighShelf(fs, 1800.0f, 0.707f, juce::Decibels::decibelsToGain(odToneDb));
+        odToneFilter.coefficients = Coeffs::makeHighShelf(fs, 1800.0f, 0.707f, juce::Decibels::decibelsToGain(odToneDb));
 
-        // Pre-distortion tone stack (Mark series keeps bass low to stay tight!)
         const float bassDb = juce::jmap(p.bass, 0.0f, 10.0f, -9.0f, 7.5f);
         const float midDb = juce::jmap(p.mid, 0.0f, 10.0f, -7.0f, 6.5f);
         const float trebDb = juce::jmap(p.treble, 0.0f, 10.0f, -6.0f, 8.5f);
         const float presDb = juce::jmap(p.presence, 0.0f, 10.0f, -6.0f, 8.0f);
 
-        *preBass.state = *Coeffs::makeLowShelf(fs, 130.0f, 0.707f, juce::Decibels::decibelsToGain(bassDb));
-        *preMid.state = *Coeffs::makePeakFilter(fs, 650.0f, 1.1f, juce::Decibels::decibelsToGain(midDb));
-        *preTreble.state = *Coeffs::makeHighShelf(fs, 2100.0f, 0.707f, juce::Decibels::decibelsToGain(trebDb));
-        *pullBrightFilter.state = *Coeffs::makeHighShelf(fs, 3600.0f, 0.8f, juce::Decibels::decibelsToGain(3.2f));
-        *presenceFilter.state = *Coeffs::makeHighShelf(fs, 4200.0f, 0.707f, juce::Decibels::decibelsToGain(presDb));
+        preBass.coefficients = Coeffs::makeLowShelf(fs, 130.0f, 0.707f, juce::Decibels::decibelsToGain(bassDb));
+        preMid.coefficients = Coeffs::makePeakFilter(fs, 650.0f, 1.1f, juce::Decibels::decibelsToGain(midDb));
+        preTreble.coefficients = Coeffs::makeHighShelf(fs, 2100.0f, 0.707f, juce::Decibels::decibelsToGain(trebDb));
+        pullBrightFilter.coefficients = Coeffs::makeHighShelf(fs, 3600.0f, 0.8f, juce::Decibels::decibelsToGain(3.2f));
+        presenceFilter.coefficients = Coeffs::makeHighShelf(fs, 4200.0f, 0.707f, juce::Decibels::decibelsToGain(presDb));
 
-        // Mesa 5-Band Graphic EQ
         static constexpr float freqs[5] = { 80.0f, 240.0f, 750.0f, 2200.0f, 6600.0f };
         const float gains[5] = { p.eq80, p.eq240, p.eq750, p.eq2200, p.eq6600 };
         for (int i = 0; i < 5; ++i)
-            *eqBands[i].state = *Coeffs::makePeakFilter(fs, freqs[i], 1.45f, juce::Decibels::decibelsToGain(gains[i]));
+            eqBands[static_cast<size_t>(i)].coefficients = Coeffs::makePeakFilter(fs, freqs[i], 1.45f, juce::Decibels::decibelsToGain(gains[i]));
 
-        // Mesa Rectifier 4x12 Celestion V30 Voicing
-        *cabHighPass.state = *Coeffs::makeHighPass(fs, p.cabLowCut, 0.75f);
-        *cabLowPass.state = *Coeffs::makeLowPass(fs, p.cabHighCut, 0.85f);
+        cabHighPass.coefficients = Coeffs::makeHighPass(fs, p.cabLowCut, 0.75f);
+        cabLowPass.coefficients = Coeffs::makeLowPass(fs, p.cabHighCut, 0.85f);
         const float micShift = juce::jmap(p.micBlend, 0.0f, 1.0f, 1.0f, 0.86f);
-        *cabV30Peak1.state = *Coeffs::makePeakFilter(fs, 118.0f, 1.5f, juce::Decibels::decibelsToGain(3.8f));
-        *cabV30Notch.state = *Coeffs::makePeakFilter(fs, 480.0f, 2.2f, juce::Decibels::decibelsToGain(-3.5f));
-        *cabV30Peak2.state = *Coeffs::makePeakFilter(fs, 2650.0f * micShift, 2.1f, juce::Decibels::decibelsToGain(4.5f - p.micBlend * 1.8f));
-
-        lastParamsValid = true;
+        cabV30Peak1.coefficients = Coeffs::makePeakFilter(fs, 118.0f, 1.5f, juce::Decibels::decibelsToGain(3.8f));
+        cabV30Notch.coefficients = Coeffs::makePeakFilter(fs, 480.0f, 2.2f, juce::Decibels::decibelsToGain(-3.5f));
+        cabV30Peak2.coefficients = Coeffs::makePeakFilter(fs, 2650.0f * micShift, 2.1f, juce::Decibels::decibelsToGain(4.5f - p.micBlend * 1.8f));
     }
 
     double fs = 44100.0;
-    int channels = 2;
-    bool lastParamsValid = false;
 
-    using Filter = juce::dsp::ProcessorDuplicator<juce::dsp::IIR::Filter<float>, juce::dsp::IIR::Coefficients<float>>;
+    using Filter = juce::dsp::IIR::Filter<float>;
     Filter wahFilter, odHighPass, odToneFilter;
     Filter preBass, preMid, preTreble, pullBrightFilter, presenceFilter;
     std::array<Filter, 5> eqBands;
