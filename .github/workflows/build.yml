@@ -1,0 +1,43 @@
+name: Build Morton Rig (Standalone + VST3)
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure CMake
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Standalone and VST3
+        run: cmake --build build --config Release --parallel
+
+      - name: Upload Windows Standalone & VST3
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MortonRig-Windows
+          path: |
+            build/MortonRigVST3_artefacts/Release/Standalone/
+            build/MortonRigVST3_artefacts/Release/VST3/
+
+      - name: Upload macOS Standalone, VST3 & AU
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v4
+        with:
+          name: MortonRig-macOS
+          path: |
+            build/MortonRigVST3_artefacts/Release/Standalone/
+            build/MortonRigVST3_artefacts/Release/VST3/
+            build/MortonRigVST3_artefacts/Release/AU/
