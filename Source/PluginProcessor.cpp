@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include <cmath>
 
 MortonRigAudioProcessor::MortonRigAudioProcessor()
     : AudioProcessor(BusesProperties()
@@ -91,7 +92,14 @@ juce::AudioProcessorValueTreeState::ParameterLayout MortonRigAudioProcessor::cre
 
 void MortonRigAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
-    signalChain.prepare(sampleRate, samplesPerBlock, getTotalNumOutputChannels());
+    currentSampleRate = (sampleRate > 1000.0) ? sampleRate : 44100.0;
+    signalChain.prepare(currentSampleRate, samplesPerBlock, getTotalNumOutputChannels());
+    tunerBuffer.fill(0.0f);
+    tunerWriteIdx = 0;
+    tunerHopCounter = 0;
+    metroSampleCounter = 0.0;
+    metroBeatIndex = 0;
+    clickEnv = 0.0f;
 }
 
 void MortonRigAudioProcessor::releaseResources()
@@ -107,9 +115,77 @@ bool MortonRigAudioProcessor::isBusesLayoutSupported(const BusesLayout& layouts)
     return true;
 }
 
+float MortonRigAudioProcessor::estimatePitchAutocorr() const
+{
+    // Unwrap circular buffer into linear order for clean autocorrelation
+    float rms = 0.0f;
+    for (int i = 0; i < kTunerBufSize; ++i)
+        rms += tunerBuffer[static_cast<size_t>(i)] * tunerBuffer[static_cast<size_t>(i)];
+    rms = std::sqrt(rms / static_cast<float>(kTunerBufSize));
+    if (rms < 0.008f)
+        return 0.0f;
+
+    // Guitar range: ~55 Hz (Drop A/B) to ~420 Hz (high E + harmonics)
+    const int minLag = juce::jmax(16, static_cast<int>(currentSampleRate / 420.0));
+    const int maxLag = juce::jmin(kTunerBufSize / 2, static_cast<int>(currentSampleRate / 55.0));
+
+    float bestCorr = 0.0f;
+    int bestLag = -1;
+    const int win = kTunerBufSize / 2;
+
+    for (int lag = minLag; lag <= maxLag; ++lag)
+    {
+        float sum = 0.0f;
+        float e1 = 0.0f;
+        float e2 = 0.0f;
+        for (int i = 0; i < win; i += 2)
+        {
+            const int idx1 = (tunerWriteIdx + i) % kTunerBufSize;
+            const int idx2 = (tunerWriteIdx + i + lag) % kTunerBufSize;
+            const float x1 = tunerBuffer[static_cast<size_t>(idx1)];
+            const float x2 = tunerBuffer[static_cast<size_t>(idx2)];
+            sum += x1 * x2;
+            e1 += x1 * x1;
+            e2 += x2 * x2;
+        }
+        const float denom = std::sqrt(e1 * e2) + 1.0e-8f;
+        const float corr = sum / denom;
+        if (corr > bestCorr)
+        {
+            bestCorr = corr;
+            bestLag = lag;
+        }
+    }
+
+    if (bestLag > 0 && bestCorr > 0.62f)
+        return static_cast<float>(currentSampleRate / static_cast<double>(bestLag));
+    return 0.0f;
+}
+
 void MortonRigAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
+
+    const int numSamples = buffer.getNumSamples();
+    const int numCh = buffer.getNumChannels();
+
+    // Feed clean DI input into tuner ring buffer BEFORE gate/amp processing
+    if (tunerActive.load() && numCh > 0)
+    {
+        const float* ch0 = buffer.getReadPointer(0);
+        for (int n = 0; n < numSamples; ++n)
+        {
+            tunerBuffer[static_cast<size_t>(tunerWriteIdx)] = ch0[n];
+            tunerWriteIdx = (tunerWriteIdx + 1) % kTunerBufSize;
+            if (++tunerHopCounter >= 512)
+            {
+                tunerHopCounter = 0;
+                const float pitch = estimatePitchAutocorr();
+                if (pitch > 0.0f)
+                    detectedPitchHz.store(pitch);
+            }
+        }
+    }
 
     MortonRig::ChainParams p;
     p.gateOn = apvts.getRawParameterValue("gateOn")->load() > 0.5f;
@@ -169,118 +245,42 @@ void MortonRigAudioProcessor::processBlock(juce::AudioBuffer<float>& buffer, juc
     float inPk = 0.0f, outPk = 0.0f;
     signalChain.process(buffer, p, inPk, outPk);
     inputPeak.store(inPk);
-    outputPeak.store(outPk);
-}
 
-int MortonRigAudioProcessor::getNumPrograms()
-{
-    return static_cast<int>(MortonRig::getFactoryPresets().size());
-}
+    // Silent tuning mute
+    if (tunerActive.load() && tunerMute.load())
+    {
+        buffer.clear();
+        outPk = 0.0f;
+    }
 
-int MortonRigAudioProcessor::getCurrentProgram()
-{
-    return currentProgramIndex;
-}
+    // Built-in Adjustable Metronome click mix (added cleanly after amp/cab so it never distorts)
+    if (metroOn.load())
+    {
+        const double bpm = juce::jlimit(40.0, 240.0, static_cast<double>(metroBpm.load()));
+        const double samplesPerBeat = currentSampleRate * 60.0 / bpm;
+        const int beatsPerBar = juce::jmax(1, metroBeatsPerBar.load());
+        const float vol = juce::jlimit(0.0f, 1.0f, metroVolume.load()) * 0.55f;
+        const float decayCoeff = std::exp(-1.0f / static_cast<float>(currentSampleRate * 0.014));
 
-void MortonRigAudioProcessor::setCurrentProgram(int index)
-{
-    applyPreset(index);
-}
+        for (int n = 0; n < numSamples; ++n)
+        {
+            if (metroSampleCounter <= 0.0)
+            {
+                const bool isDownbeat = (metroBeatIndex == 0);
+                clickFreq = isDownbeat ? 1240.0f : 840.0f;
+                clickEnv = isDownbeat ? 1.0f : 0.68f;
+                clickPhase = 0.0f;
+                metroCurrentBeat.store(metroBeatIndex);
+                metroBeatIndex = (metroBeatIndex + 1) % beatsPerBar;
+                metroSampleCounter += samplesPerBeat;
+            }
+            metroSampleCounter -= 1.0;
 
-const juce::String MortonRigAudioProcessor::getProgramName(int index)
-{
-    const auto& presets = MortonRig::getFactoryPresets();
-    if (index >= 0 && index < static_cast<int>(presets.size()))
-        return presets[static_cast<size_t>(index)].name;
-    return {};
-}
-
-void MortonRigAudioProcessor::applyPreset(int index)
-{
-    const auto& presets = MortonRig::getFactoryPresets();
-    if (index < 0 || index >= static_cast<int>(presets.size()))
-        return;
-
-    currentProgramIndex = index;
-    const auto& pr = presets[static_cast<size_t>(index)];
-
-    auto setParam = [&](const char* id, float value) {
-        if (auto* param = apvts.getParameter(id))
-            param->setValueNotifyingHost(param->convertTo0to1(value));
-    };
-
-    setParam("gateOn", pr.gateOn ? 1.0f : 0.0f);
-    setParam("gateThresh", pr.gateThreshDb);
-    setParam("gateDecay", pr.gateDecayMs);
-    setParam("wahOn", pr.wahOn ? 1.0f : 0.0f);
-    setParam("wahPos", pr.wahPos);
-
-    setParam("odOn", pr.odOn ? 1.0f : 0.0f);
-    setParam("odModel", static_cast<float>(pr.odModel));
-    setParam("odDrive", pr.odDrive);
-    setParam("odTone", pr.odTone);
-    setParam("odLevel", pr.odLevel);
-
-    setParam("ampModel", static_cast<float>(pr.ampModel));
-    setParam("ampBlend", pr.ampBlend);
-    setParam("pullBright", pr.pullBright ? 1.0f : 0.0f);
-    setParam("harmonicsMode", pr.harmonicsMode ? 1.0f : 0.0f);
-    setParam("gain", pr.gain);
-    setParam("drive", pr.drive);
-    setParam("bass", pr.bass);
-    setParam("mid", pr.mid);
-    setParam("treble", pr.treble);
-    setParam("presence", pr.presence);
-    setParam("master", pr.master);
-
-    setParam("eqOn", pr.eqOn ? 1.0f : 0.0f);
-    setParam("eq80", pr.eq80);
-    setParam("eq240", pr.eq240);
-    setParam("eq750", pr.eq750);
-    setParam("eq2200", pr.eq2200);
-    setParam("eq6600", pr.eq6600);
-
-    setParam("cabOn", pr.cabOn ? 1.0f : 0.0f);
-    setParam("micBlend", pr.micBlend);
-    setParam("cabLowCut", pr.cabLowCut);
-    setParam("cabHighCut", pr.cabHighCut);
-
-    setParam("phaserOn", pr.phaserOn ? 1.0f : 0.0f);
-    setParam("phaserSpeed", pr.phaserSpeed);
-    setParam("phaserScript", pr.phaserScript ? 1.0f : 0.0f);
-
-    setParam("chorusOn", pr.chorusOn ? 1.0f : 0.0f);
-    setParam("chorusRate", pr.chorusRate);
-    setParam("chorusDepth", pr.chorusDepth);
-    setParam("chorusMix", pr.chorusMix);
-
-    setParam("delayOn", pr.delayOn ? 1.0f : 0.0f);
-    setParam("delayTime", pr.delayTimeMs);
-    setParam("delayFeedback", pr.delayFeedback);
-    setParam("delayMix", pr.delayMix);
-    setParam("delayMod", pr.delayMod ? 1.0f : 0.0f);
-}
-
-void MortonRigAudioProcessor::getStateInformation(juce::MemoryBlock& destData)
-{
-    auto state = apvts.copyState();
-    std::unique_ptr<juce::XmlElement> xml(state.createXml());
-    copyXmlToBinary(*xml, destData);
-}
-
-void MortonRigAudioProcessor::setStateInformation(const void* data, int sizeInBytes)
-{
-    std::unique_ptr<juce::XmlElement> xmlState(getXmlFromBinary(data, sizeInBytes));
-    if (xmlState && xmlState->hasTagName(apvts.state.getType()))
-        apvts.replaceState(juce::ValueTree::fromXml(*xmlState));
-}
-
-juce::AudioProcessorEditor* MortonRigAudioProcessor::createEditor()
-{
-    return new MortonRigAudioProcessorEditor(*this);
-}
-
-juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
-{
-    return new MortonRigAudioProcessor();
-}
+            if (clickEnv > 0.0005f)
+            {
+                const float click = std::sin(clickPhase) * clickEnv * vol;
+                clickPhase += static_cast<float>(juce::MathConstants<double>::twoPi * static_cast<double>(clickFreq) / currentSampleRate);
+                clickEnv *= decayCoeff;
+                for (int ch = 0; ch < numCh; ++ch)
+                    buffer.getWritePointer(ch)[n] = juce::jlimit(-1.0f, 1.0f, buffer.getReadPointer(ch)[n] + click);
+                outPk = juce::jmax(outPk, std::abs(click));
